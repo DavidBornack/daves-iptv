@@ -1,0 +1,201 @@
+package com.davebornack.iptv
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import org.videolan.libvlc.LibVLC
+import org.videolan.libvlc.Media
+import org.videolan.libvlc.MediaPlayer
+import org.videolan.libvlc.util.VLCVideoLayout
+
+val LocalVlc = compositionLocalOf<VlcController?> { null }
+val LocalAppState = compositionLocalOf<IptvState?> { null }
+
+private const val STALL_MS = 10_000L
+
+/** Optional VLC playback engine. Uses libVLC's own default behavior and a configurable network cache. */
+class VlcController(
+    context: Context,
+    private val state: IptvState,
+    private val prefs: SharedPreferences
+) {
+    private val libVlc = LibVLC(context, arrayListOf<String>())
+    val mediaPlayer = MediaPlayer(libVlc)
+    private val handler = Handler(Looper.getMainLooper())
+    private var currentUrl: String? = null
+    private var pending: Runnable? = null
+    private var attempts = 0
+    @Volatile private var lastProgress = System.currentTimeMillis()
+
+    /** Frozen-stream watchdog: if playback should be running but no time has advanced for a while, reconnect. */
+    private val watchdog = object : Runnable {
+        override fun run() {
+            val url = currentUrl
+            if (url != null && !paused && pending == null &&
+                System.currentTimeMillis() - lastProgress > STALL_MS
+            ) {
+                lastProgress = System.currentTimeMillis()
+                state.status = "Stream stalled - reconnecting"
+                retry()
+            }
+            handler.postDelayed(this, 3000)
+        }
+    }
+
+    init {
+        handler.postDelayed(watchdog, 3000)
+        mediaPlayer.setEventListener { event ->
+            when (event.type) {
+                MediaPlayer.Event.Playing -> { attempts = 0; lastProgress = System.currentTimeMillis() }
+                MediaPlayer.Event.TimeChanged -> lastProgress = System.currentTimeMillis()
+                MediaPlayer.Event.EncounteredError -> handler.post { retry() }
+                MediaPlayer.Event.EndReached -> handler.post { retry() }
+            }
+        }
+    }
+
+    fun attach(layout: VLCVideoLayout) {
+        mediaPlayer.attachViews(layout, null, false, false)
+    }
+
+    fun detach() {
+        mediaPlayer.detachViews()
+    }
+
+    fun play(url: String) {
+        cancelPending()
+        attempts = 0
+        currentUrl = url
+        paused = false
+        start(url)
+    }
+
+    private fun start(url: String) {
+        val media = Media(libVlc, Uri.parse(url))
+        val cache = prefs.getInt("vlc_cache_ms", 5000)
+        media.addOption(":network-caching=$cache")
+        media.addOption(":live-caching=$cache")
+        media.addOption(":http-reconnect")
+        lastProgress = System.currentTimeMillis()
+        mediaPlayer.media = media
+        media.release()
+        mediaPlayer.play()
+    }
+
+    /** Same retry settings as the ExoPlayer engine. */
+    private fun retry() {
+        val url = currentUrl ?: return
+        val max = prefs.getInt("retry_count", 10)
+        val delaySec = prefs.getInt("retry_delay", 2)
+        cancelPending()
+        if (attempts >= max) {
+            val tried = attempts
+            attempts = 0
+            state.status = "Playback failed after $tried retries (VLC)"
+            state.fullscreen = false
+            return
+        }
+        attempts++
+        state.status = "Connection lost - retry $attempts of $max in ${delaySec}s"
+        val run = Runnable { start(url) }
+        pending = run
+        handler.postDelayed(run, delaySec * 1000L)
+    }
+
+    fun pause() {
+        mediaPlayer.pause()
+        paused = true
+    }
+
+    var paused by mutableStateOf(false)
+
+    fun togglePause() {
+        if (mediaPlayer.isPlaying) { mediaPlayer.pause(); paused = true } else { mediaPlayer.play(); paused = false }
+    }
+
+    private fun cycle(tracks: Array<MediaPlayer.TrackDescription>?, current: Int, set: (Int) -> Unit): String {
+        if (tracks == null || tracks.isEmpty()) return "none available"
+        val i = tracks.indexOfFirst { it.id == current }
+        val next = tracks[(i + 1) % tracks.size]
+        set(next.id)
+        return next.name ?: "track ${next.id}"
+    }
+
+    fun cycleAudio(): String = "Audio: " + cycle(mediaPlayer.audioTracks, mediaPlayer.audioTrack) { mediaPlayer.setAudioTrack(it) }
+    fun cycleSubtitles(): String = "Subtitles: " + cycle(mediaPlayer.spuTracks, mediaPlayer.spuTrack) { mediaPlayer.setSpuTrack(it) }
+    fun cycleQuality(): String = "Quality: " + cycle(mediaPlayer.videoTracks, mediaPlayer.videoTrack) { mediaPlayer.setVideoTrack(it) }
+
+    private val scales = listOf(
+        MediaPlayer.ScaleType.SURFACE_BEST_FIT to "Best fit",
+        MediaPlayer.ScaleType.SURFACE_FILL to "Fill",
+        MediaPlayer.ScaleType.SURFACE_16_9 to "16:9",
+        MediaPlayer.ScaleType.SURFACE_4_3 to "4:3",
+        MediaPlayer.ScaleType.SURFACE_ORIGINAL to "Original"
+    )
+    private var scaleIndex = 0
+
+    fun cycleAspect(): String {
+        scaleIndex = (scaleIndex + 1) % scales.size
+        mediaPlayer.videoScale = scales[scaleIndex].first
+        return "Aspect: " + scales[scaleIndex].second
+    }
+
+    private fun cancelPending() {
+        pending?.let { handler.removeCallbacks(it) }
+        pending = null
+    }
+
+    fun release() {
+        handler.removeCallbacks(watchdog)
+        cancelPending()
+        mediaPlayer.stop()
+        mediaPlayer.detachViews()
+        mediaPlayer.release()
+        libVlc.release()
+    }
+}
+
+@Composable
+fun rememberVlcController(state: IptvState): VlcController {
+    val ctx = LocalContext.current
+    val controller = remember { VlcController(ctx.applicationContext, state, Store.prefs(ctx)) }
+    DisposableEffect(controller) {
+        val owner = ctx as? LifecycleOwner
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) controller.pause()
+        }
+        owner?.lifecycle?.addObserver(observer)
+        onDispose {
+            owner?.lifecycle?.removeObserver(observer)
+            controller.release()
+        }
+    }
+    return controller
+}
+
+/** Only one surface can show VLC at a time, so [active] decides which composable currently owns it. */
+@Composable
+fun VlcSurface(controller: VlcController, active: Boolean, modifier: Modifier) {
+    val layout = remember { mutableStateOf<VLCVideoLayout?>(null) }
+    AndroidView(modifier = modifier, factory = { ctx -> VLCVideoLayout(ctx).also { it.keepScreenOn = true; layout.value = it } })
+    DisposableEffect(layout.value, active) {
+        val l = layout.value
+        if (l != null && active) controller.attach(l)
+        onDispose { if (l != null && active) controller.detach() }
+    }
+}

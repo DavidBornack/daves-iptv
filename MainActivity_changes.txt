@@ -1,0 +1,50 @@
+Changes to make in your MainActivity.kt for multiple sources (Main / Hot / ...)
+=============================================================================
+Nothing else in the file changes: player setup, buffer presets, pick(),
+YouTube / Plex launchers and your request code all stay exactly as they are.
+
+1. STARTUP - replace these three lines (they must stay BEFORE setContent):
+
+       val prefs = Store.prefs(this)
+       state.playlistUrl = prefs.getString("playlist_url", "").orEmpty()
+       state.epgUrl = prefs.getString("epg_url", "").orEmpty()
+
+   with:
+
+       Sources.load(this, state)
+
+   (If you already have a saved single playlist/guide URL, it becomes the
+   "Main" source automatically.)
+
+2. Actions(...) - delete the onSaveSettings line and add:
+
+       onSaveSources = { list ->
+           Sources.save(this, state, list)
+           refresh()
+       },
+
+   Keep:  onRefresh = { refresh() }  and all the other entries.
+
+3. loadFromDisk() - make the whole function:
+
+       private fun loadFromDisk() {
+           lifecycleScope.launch { Sources.loadFromDisk(this@MainActivity, state) }
+       }
+
+4. refresh() - make the whole function:
+
+       private fun refresh() {
+           lifecycleScope.launch { Sources.refreshAll(this@MainActivity, state) }
+       }
+
+5. DELETE saveSettings().
+
+6. LAUNCH REFRESH - replace the old stale check (guideFile / stale / if (stale ...))
+   with:
+
+       if (Sources.isStale(this, state)) refresh()
+
+   The "every 3 hours" loop below it stays as it is.
+
+Also remove any remaining lines that assign state.channels, state.guide,
+state.playlistUrl or state.epgUrl - those are now handled by Sources.kt.
