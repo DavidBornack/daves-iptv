@@ -23,7 +23,8 @@ data class Program(
     val channelId: String,
     val start: Long,
     val stop: Long,
-    val title: String
+    val title: String,
+    val desc: String = ""
 )
 
 object M3uParser {
@@ -73,8 +74,10 @@ object XmltvParser {
         var start = 0L
         var stop = 0L
         var title = ""
+        var desc = ""
         var inProg = false
         var inTitle = false
+        var inDesc = false
 
         var event = parser.eventType
         while (event != XmlPullParser.END_DOCUMENT) {
@@ -86,16 +89,22 @@ object XmltvParser {
                         start = parseTime(parser.getAttributeValue(null, "start"))
                         stop = parseTime(parser.getAttributeValue(null, "stop"))
                         title = ""
+                        desc = ""
                     }
                     "title" -> if (inProg && title.isEmpty()) inTitle = true
+                    "desc" -> if (inProg && desc.isEmpty()) inDesc = true
                 }
-                XmlPullParser.TEXT -> if (inTitle) title += parser.text
+                XmlPullParser.TEXT -> {
+                    if (inTitle) title += parser.text
+                    if (inDesc && desc.length < 400) desc += parser.text
+                }
                 XmlPullParser.END_TAG -> when (parser.name) {
                     "title" -> inTitle = false
+                    "desc" -> inDesc = false
                     "programme" -> {
                         if (inProg && chan.isNotEmpty() && stop > now && start < windowEnd) {
                             result.getOrPut(chan) { mutableListOf() }
-                                .add(Program(chan, start, stop, title.trim()))
+                                .add(Program(chan, start, stop, title.trim(), desc.trim()))
                         }
                         inProg = false
                     }

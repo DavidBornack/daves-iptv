@@ -104,6 +104,12 @@ object Sources {
 
     private fun hasRealUrl(url: String) = url.isNotBlank() && !url.contains(PLACEHOLDER_HOST)
 
+    /** " - no guide URL: Hot" for sources that have a playlist but no guide address, or empty text. */
+    private fun missingGuideNote(state: IptvState): String {
+        val names = state.sources.filter { hasRealUrl(it.playlistUrl) && !hasRealUrl(it.epgUrl) }.map { it.name }
+        return if (names.isEmpty()) "" else " - no guide URL: " + names.joinToString(", ")
+    }
+
     /** Reads every source's saved files from disk into [state]. */
     suspend fun loadFromDisk(ctx: Context, state: IptvState) {
         val now = System.currentTimeMillis()
@@ -116,11 +122,19 @@ object Sources {
                     try {
                         gd.inputStream().use { XmltvParser.parse(it, now) }
                     } catch (e: Exception) {
+                        android.util.Log.w("IptvSources", "${s.name}: guide parse failed: ${e.javaClass.simpleName}: ${e.message}")
                         emptyMap()
                     }
                 } else {
                     emptyMap()
                 }
+                val matched = chans.count { progs[it.tvgId] != null || progs[it.name] != null }
+                android.util.Log.i(
+                    "IptvSources",
+                    "${s.name}: playlist ${if (pl.exists()) pl.length() else -1} bytes, ${chans.size} channels; " +
+                        "guide ${if (gd.exists()) gd.length() else -1} bytes, age ${if (gd.exists()) (now - gd.lastModified()) / 60_000 else -1} min, " +
+                        "${progs.size} guide channels, ${progs.values.sumOf { it.size }} programs, $matched channels matched"
+                )
                 s.id to SourceData(chans, progs)
             }
         }
@@ -136,12 +150,14 @@ object Sources {
         try {
             withContext(Dispatchers.IO) { downloadTo(src.playlistUrl, playlistFile(ctx, src.id)) }
         } catch (e: Exception) {
+            android.util.Log.w("IptvSources", "${src.name}: playlist download failed: ${e.javaClass.simpleName}: ${e.message}")
             problems += "${src.name} playlist: ${e.message}"
         }
         if (hasRealUrl(src.epgUrl)) {
             try {
                 withContext(Dispatchers.IO) { downloadTo(src.epgUrl, guideFile(ctx, src.id)) }
             } catch (e: Exception) {
+                android.util.Log.w("IptvSources", "${src.name}: guide download failed: ${e.javaClass.simpleName}: ${e.message}")
                 problems += "${src.name} guide: ${e.message}"
             }
         }
@@ -161,7 +177,7 @@ object Sources {
         loadFromDisk(ctx, state)
         state.status = when {
             attempted == 0 -> "Add your URLs in Settings"
-            problems.isEmpty() -> "Updated ${fmt(System.currentTimeMillis())}"
+            problems.isEmpty() -> "Updated ${fmt(System.currentTimeMillis())}" + missingGuideNote(state)
             else -> "Update failed - " + problems.joinToString("; ")
         }
     }
@@ -183,7 +199,7 @@ object Sources {
                 problems += refreshOne(ctx, src)
             }
             loadFromDisk(ctx, state)
-            state.status = if (problems.isEmpty()) "Updated ${fmt(now)}" else "Update failed - " + problems.joinToString("; ")
+            state.status = if (problems.isEmpty()) "Updated ${fmt(now)}" + missingGuideNote(state) else "Update failed - " + problems.joinToString("; ")
         }
     }
 }

@@ -24,8 +24,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -57,6 +59,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.foundation.border
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -70,6 +74,12 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.aspectRatio
+import kotlin.math.roundToInt
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.exoplayer.ExoPlayer
@@ -136,12 +146,30 @@ class IptvState {
     val channels: List<Channel> get() = sourceData[activeSource]?.channels ?: emptyList()
     val guide: Map<String, List<Program>> get() = sourceData[activeSource]?.guide ?: emptyMap()
     var selected by mutableStateOf<Channel?>(null)
+    /** Channel highlighted in the guide. The preview keeps playing [selected] until the user presses OK. */
+    var focused by mutableStateOf<Channel?>(null)
     var fullscreen by mutableStateOf(false)
     var status by mutableStateOf("")
     var bufferPreset by mutableStateOf(1)
     var guideCategory by mutableStateOf("All")
     var engine by mutableStateOf("vlc")
     var favorites by mutableStateOf<Set<String>>(emptySet())
+    var hidden by mutableStateOf<Set<String>>(emptySet())
+    var hiddenGroups by mutableStateOf<Set<String>>(emptySet())
+    var recent by mutableStateOf<List<String>>(emptyList())
+    var searchOpen by mutableStateOf(false)
+    var menuChannel by mutableStateOf<Channel?>(null)
+    var menuGroup by mutableStateOf<String?>(null)
+    /** 0 = off, then 30 / 60 / 90 minutes. */
+    var sleepStep by mutableStateOf(0)
+    var sleepAt by mutableStateOf(0L)
+    var showStats by mutableStateOf(false)
+    /** The small preview box can be highlighted with the remote; OK on it goes to full screen. */
+    val previewFocus = androidx.compose.ui.focus.FocusRequester()
+    var previewFocused by mutableStateOf(false)
+    var openPreview: () -> Unit = {}
+    /** Where the small preview slot currently is on screen; the single video surface is placed over it. */
+    var previewRect by mutableStateOf<androidx.compose.ui.geometry.Rect?>(null)
 }
 
 /** Adds or removes a channel from the favorites list and saves it. */
@@ -202,7 +230,24 @@ fun AppScreen(state: IptvState, player: ExoPlayer, actions: Actions) {
 
     val appContext = LocalContext.current
     remember { state.favorites = Store.prefs(appContext).getStringSet("favorites", emptySet())?.toSet() ?: emptySet(); true }
+    remember { loadExtras(appContext, state); true }
+    state.openPreview = { state.selected?.let { actions.onOpenFullscreen(it) } }
+    LaunchedEffect(state.channels.size) {
+        if (state.selected == null) {
+            val n = Store.prefs(appContext).getString("last_channel", null)
+            state.channels.firstOrNull { it.name == n }?.let { state.selected = it }
+        }
+    }
+    LaunchedEffect(state.selected) {
+        state.selected?.let { Store.prefs(appContext).edit().putString("last_channel", it.name).apply() }
+    }
+    LaunchedEffect(state.fullscreen, state.selected) {
+        val c = state.selected
+        if (state.fullscreen && c != null) markRecent(appContext, state, c)
+    }
     var watched by remember { mutableStateOf<Channel?>(null) }
+    var miniOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(state.fullscreen) { if (!state.fullscreen) miniOpen = false }
     var lastWatched by remember { mutableStateOf<Channel?>(null) }
     LaunchedEffect(state.fullscreen, state.selected) {
         val cur = state.selected
@@ -227,6 +272,18 @@ fun AppScreen(state: IptvState, player: ExoPlayer, actions: Actions) {
     }
     LaunchedEffect(Unit) { state.engine = "vlc"; Store.prefs(appContext).edit().putString("engine", "vlc").apply() }
     val vlc = if (state.engine == "vlc") rememberVlcController(state) else null
+    LaunchedEffect(state.sleepAt) {
+        if (state.sleepAt > 0L) {
+            while (System.currentTimeMillis() < state.sleepAt) delay(1000)
+            if (state.sleepAt > 0L) {
+                state.fullscreen = false
+                vlc?.pause()
+                state.sleepAt = 0L
+                state.sleepStep = 0
+                state.status = "Sleep timer ended - playback paused"
+            }
+        }
+    }
     LaunchedEffect(state.selected?.url, state.engine) {
         val url = state.selected?.url
         if (vlc != null) {
@@ -267,7 +324,8 @@ fun AppScreen(state: IptvState, player: ExoPlayer, actions: Actions) {
             onYouTube = actions.onYouTube,
             onPlex = actions.onPlex,
             focusRequester = railFocus,
-            onFocusChange = { railFocused = it }
+            onFocusChange = { railFocused = it },
+            rightTarget = if (state.previewRect != null && state.selected != null && !state.fullscreen) state.previewFocus else null
         )
         Box(Modifier.weight(1f).fillMaxHeight().padding(21.dp)) {
             when (section) {
@@ -277,9 +335,29 @@ fun AppScreen(state: IptvState, player: ExoPlayer, actions: Actions) {
             }
         }
     }
+    if (vlc != null) {
+        // One video surface for the whole app: it is resized between the preview slot and full screen,
+        // never torn down and re-attached, which is what made video go black before.
+        val rect = state.previewRect
+        val dens = LocalDensity.current
+        val videoMod = when {
+            state.fullscreen -> Modifier.fillMaxSize().background(Color.Black)
+            rect != null -> Modifier
+                .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
+                .size(with(dens) { rect.width.toDp() }, with(dens) { rect.height.toDp() })
+                .then(if (state.previewFocused) Modifier.border(3.dp, Accent) else Modifier)
+            // Parked off screen at a small valid size: a zero-size surface would be destroyed.
+            else -> Modifier.offset { IntOffset(-400, -400) }.size(32.dp, 18.dp)
+        }
+        Box(videoMod) { VlcSurface(vlc, active = true, modifier = Modifier.fillMaxSize()) }
+    }
+    if (!state.fullscreen) {
+        if (state.searchOpen) SearchDialog(state, actions) { state.searchOpen = false }
+        state.menuChannel?.let { ch -> ChannelMenu(state, ch, appContext) { state.menuChannel = null } }
+        state.menuGroup?.let { g -> GroupMenu(state, g, appContext) { state.menuGroup = null } }
+    }
     if (state.fullscreen) {
-        Box(Modifier.fillMaxSize().background(Color.Black)) {
-            PlayerSurface(player, Modifier.fillMaxSize(), fullscreen = true)
+        Box(Modifier.fillMaxSize()) {
             if (vlc != null) {
                 val cur = state.selected
                 var tick by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -295,8 +373,12 @@ fun AppScreen(state: IptvState, player: ExoPlayer, actions: Actions) {
                     isFavorite = cur != null && cur.name in state.favorites,
                     onToggleFavorite = { if (cur != null) toggleFavorite(appContext, state, cur) },
                     hasLast = lastWatched != null,
-                    onLast = { lastWatched?.let { actions.onOpenFullscreen(it) } }
+                    onLast = { lastWatched?.let { actions.onOpenFullscreen(it) } },
+                    suspended = miniOpen,
+                    onOpenMini = { miniOpen = true }
                 ) { state.fullscreen = false }
+                if (miniOpen) MiniGuide(state, actions) { miniOpen = false }
+                if (state.showStats) StatsOverlay(vlc, Modifier.align(Alignment.TopStart).padding(16.dp))
             }
         }
     }
@@ -316,7 +398,8 @@ fun Rail(
     onYouTube: () -> Unit,
     onPlex: () -> Unit,
     focusRequester: FocusRequester,
-    onFocusChange: (Boolean) -> Unit
+    onFocusChange: (Boolean) -> Unit,
+    rightTarget: FocusRequester? = null
 ) {
     var focused by remember { mutableStateOf(false) }
     val width by animateDpAsState(if (focused) 165.dp else 66.dp, label = "rail")
@@ -332,6 +415,7 @@ fun Rail(
                 onFocusChange(it.hasFocus)
             }
             .focusRequester(focusRequester)
+            .focusProperties { if (rightTarget != null) right = rightTarget }
             .focusGroup(),
         verticalArrangement = Arrangement.spacedBy(9.dp)
     ) {
@@ -474,14 +558,9 @@ fun TvButton(text: String, onClick: () -> Unit) {
 @Composable
 fun Hero(state: IptvState, player: ExoPlayer, modifier: Modifier) {
     val ch = state.selected
-    Box(modifier.clip(RoundedCornerShape(18.dp)).background(CardBg)) {
-        PlayerSurface(player, Modifier.fillMaxSize())
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(Brush.verticalGradient(listOf(Color.Transparent, AppBg), startY = 120f))
-        )
-        Column(Modifier.align(Alignment.BottomStart).padding(18.dp)) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        VideoSlot(state, Modifier.fillMaxHeight().aspectRatio(16f / 9f))
+        Column(Modifier.padding(start = 24.dp)) {
             Text(
                 ch?.name ?: "Choose a channel",
                 color = TextPrimary,
@@ -501,6 +580,23 @@ fun Hero(state: IptvState, player: ExoPlayer, modifier: Modifier) {
             }
         }
     }
+}
+
+/** Empty space that reports its position; the app's one video surface is drawn over it. */
+@Composable
+fun VideoSlot(state: IptvState, modifier: Modifier) {
+    // Invisible focus target under the video; the highlight ring is drawn on the video itself.
+    Surface(
+        onClick = { state.openPreview() },
+        modifier = modifier
+            .focusRequester(state.previewFocus)
+            .onFocusChanged { state.previewFocused = it.isFocused }
+            .onGloballyPositioned { state.previewRect = it.boundsInRoot() },
+        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(4.dp)),
+        colors = ClickableSurfaceDefaults.colors(containerColor = Color.Transparent, focusedContainerColor = Color.Transparent),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.0f)
+    ) {}
+    DisposableEffect(Unit) { onDispose { state.previewRect = null; state.previewFocused = false } }
 }
 
 @Composable
@@ -571,18 +667,23 @@ fun GuideScreen(state: IptvState, player: ExoPlayer, actions: Actions) {
     val windowStart = now / 1_800_000L * 1_800_000L
     val windowEnd = windowStart + WINDOW_MINUTES * 60_000L
     val minuteDp = MINUTE_DP
-    // Hot guide shows the channel tiles twice as wide so long names fit.
-    val channelCol = if (state.activeSource == "hot") CHANNEL_COL * 2 else CHANNEL_COL
+    // Same channel column width for every guide.
+    val channelCol = 225
     val timelineWidth = (WINDOW_MINUTES * minuteDp).dp
     val scroll = rememberScrollState()
-    val cur = state.selected
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val playingFocus = remember { FocusRequester() }
+    val cur = state.focused ?: state.selected
     val curNow = cur?.let { nowAndNext(programsFor(state, it)).first }
 
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            PlayerSurface(player, Modifier.width(270.dp).height(152.dp).clip(RoundedCornerShape(12.dp)))
+            VideoSlot(state, Modifier.width(270.dp).height(152.dp))
             Spacer(Modifier.width(18.dp))
             Column {
+                state.selected?.let {
+                    Text("Now playing: ${it.name}", color = TextMuted, fontSize = 11.sp, maxLines = 1)
+                }
                 Text(
                     cur?.name ?: "Move focus to a channel",
                     color = TextPrimary,
@@ -590,10 +691,26 @@ fun GuideScreen(state: IptvState, player: ExoPlayer, actions: Actions) {
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    curNow?.let { "${fmt(it.start)} - ${fmt(it.stop)}   ${it.title}" } ?: "No program information",
-                    color = TextMuted,
-                    fontSize = 13.sp
+                    curNow?.title ?: "No program information",
+                    color = Accent,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
+                if (curNow != null) {
+                    Text("${fmt(curNow.start)} - ${fmt(curNow.stop)}", color = TextMuted, fontSize = 12.sp)
+                    if (curNow.desc.isNotBlank()) {
+                        Text(
+                            curNow.desc,
+                            color = TextPrimary.copy(alpha = 0.8f),
+                            fontSize = 12.sp,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.width(520.dp)
+                        )
+                    }
+                }
             }
             Spacer(Modifier.weight(1f))
             val clock by produceState(fmt(System.currentTimeMillis())) {
@@ -616,22 +733,51 @@ fun GuideScreen(state: IptvState, player: ExoPlayer, actions: Actions) {
         Spacer(Modifier.height(8.dp))
 
         // Category chips built from the playlist's groups.
-        val categories = listOf("All") + (if (state.favorites.isNotEmpty()) listOf("\u2605 Favorites") else emptyList()) + state.channels.map { it.group }.distinct().sorted()
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        val categories = listOf("All") +
+            (if (state.recent.isNotEmpty()) listOf("Recent") else emptyList()) +
+            (if (state.favorites.isNotEmpty()) listOf("\u2605 Favorites") else emptyList()) +
+            state.channels.map { it.group }.filter { it !in state.hiddenGroups }.distinct().sorted()
+        LaunchedEffect(categories) { if (state.guideCategory !in categories) state.guideCategory = "All" }
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 5.dp)
+        ) {
+            item { CategoryChip("Search", selected = false) { state.searchOpen = true } }
             items(categories) { cat ->
-                CategoryChip(cat, selected = cat == state.guideCategory) { state.guideCategory = cat }
+                val builtIn = cat == "All" || cat == "Recent" || cat == "\u2605 Favorites"
+                CategoryChip(
+                    cat,
+                    selected = cat == state.guideCategory,
+                    onLongClick = if (builtIn) null else ({ state.menuGroup = cat })
+                ) { state.guideCategory = cat }
             }
         }
         Spacer(Modifier.height(8.dp))
+        val allowed = visibleChannels(state)
         val shown = when (state.guideCategory) {
-            "All" -> state.channels
-            "\u2605 Favorites" -> state.channels.filter { it.name in state.favorites }
-            else -> state.channels.filter { it.group == state.guideCategory }
+            "All" -> allowed
+            "Recent" -> state.recent.mapNotNull { n -> allowed.firstOrNull { it.name == n } }
+            "\u2605 Favorites" -> allowed.filter { it.name in state.favorites }
+            else -> allowed.filter { it.group == state.guideCategory }
+        }
+
+        // When leaving fullscreen, put focus back on the channel that is playing.
+        var wasFullscreen by remember { mutableStateOf(state.fullscreen) }
+        LaunchedEffect(state.fullscreen) {
+            if (wasFullscreen && !state.fullscreen) {
+                val idx = shown.indexOfFirst { it == state.selected }
+                if (idx >= 0) {
+                    listState.scrollToItem(idx)
+                    delay(150)
+                    try { playingFocus.requestFocus() } catch (e: Exception) { }
+                }
+            }
+            wasFullscreen = state.fullscreen
         }
 
         // Time header. It scrolls together with the program rows below.
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Spacer(Modifier.width(channelCol.dp))
+            Spacer(Modifier.width((channelCol + 8).dp))
             Box(Modifier.weight(1f).horizontalScroll(scroll)) {
                 Box(Modifier.width(timelineWidth).height(24.dp)) {
                     // Small dot in the time header marking the current time.
@@ -655,10 +801,14 @@ fun GuideScreen(state: IptvState, player: ExoPlayer, actions: Actions) {
             }
         }
 
-        LazyColumn(Modifier.fillMaxSize()) {
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            state = listState,
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 8.dp, top = 4.dp, bottom = 4.dp)
+        ) {
             items(shown) { ch ->
                 Row(Modifier.padding(bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    ChannelTile(ch, actions, channelCol, state)
+                    ChannelTile(ch, actions, channelCol, state, state.channels.indexOf(ch) + 1, if (ch == state.selected) playingFocus else null)
                     Box(Modifier.weight(1f).horizontalScroll(scroll)) {
                         Box(Modifier.width(timelineWidth).height(ROW_HEIGHT.dp)) {
                             programsFor(state, ch).forEach { p ->
@@ -675,6 +825,13 @@ fun GuideScreen(state: IptvState, player: ExoPlayer, actions: Actions) {
                                     )
                                 }
                             }
+                            Box(
+                                Modifier
+                                    .offset(x = ((now - windowStart) / 60_000f * minuteDp).dp)
+                                    .width(2.dp)
+                                    .fillMaxHeight()
+                                    .background(Accent.copy(alpha = 0.7f))
+                            )
                         }
                     }
                 }
@@ -684,33 +841,53 @@ fun GuideScreen(state: IptvState, player: ExoPlayer, actions: Actions) {
 }
 
 @Composable
-fun CategoryChip(label: String, selected: Boolean, onClick: () -> Unit) {
+fun CategoryChip(label: String, selected: Boolean, onLongClick: (() -> Unit)? = null, onClick: () -> Unit) {
+    val lerp = androidx.compose.ui.graphics.lerp(CardBg, Accent, 0.3f)
+    val lerpFocus = androidx.compose.ui.graphics.lerp(CardFocus, Accent, 0.4f)
     Surface(
         onClick = onClick,
+        onLongClick = onLongClick,
         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(16.dp)),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (selected) Accent else CardBg,
-            focusedContainerColor = if (selected) Accent else CardFocus
+            containerColor = if (selected) lerp else CardBg,
+            focusedContainerColor = if (selected) lerpFocus else CardFocus
         ),
-        border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(2.dp, Accent))),
+        // Selected chip: accent outline with white text. Focused chip: white outline.
+        border = ClickableSurfaceDefaults.border(
+            border = if (selected) Border(BorderStroke(2.dp, Accent)) else Border.None,
+            focusedBorder = Border(BorderStroke(2.dp, Color.White))
+        ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f)
     ) {
         Box(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-            Text(label, color = if (selected) Color.Black else TextPrimary, fontSize = 12.sp, maxLines = 1)
+            Text(
+                label,
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                maxLines = 1
+            )
         }
     }
 }
 
 @Composable
-fun ChannelTile(ch: Channel, actions: Actions, width: Int = CHANNEL_COL, state: IptvState? = null) {
+fun ChannelTile(ch: Channel, actions: Actions, width: Int = CHANNEL_COL, state: IptvState? = null, number: Int = 0, focusRequester: FocusRequester? = null) {
     val tileCtx = LocalContext.current
+    val focusState = LocalAppState.current
     Surface(
         onClick = { actions.onOpenFullscreen(ch) },
-        onLongClick = { if (state != null) toggleFavorite(tileCtx, state, ch) },
+        onLongClick = { if (state != null) state.menuChannel = ch },
         modifier = Modifier
             .width(width.dp)
             .height(ROW_HEIGHT.dp)
-            .onFocusChanged { if (it.isFocused) actions.onPreview(ch) },
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .onFocusChanged {
+                if (it.isFocused) {
+                    focusState?.focused = ch
+                    if (focusState?.selected == null) actions.onPreview(ch)
+                }
+            },
         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
         colors = ClickableSurfaceDefaults.colors(containerColor = CardBg, focusedContainerColor = CardFocus),
         border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(3.dp, Accent))),
@@ -720,6 +897,9 @@ fun ChannelTile(ch: Channel, actions: Actions, width: Int = CHANNEL_COL, state: 
             Modifier.fillMaxSize().padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (number > 0) {
+                Text("$number", color = TextMuted, fontSize = 11.sp, maxLines = 1, modifier = Modifier.width(26.dp))
+            }
             AsyncImage(model = ch.logo, contentDescription = ch.name, modifier = Modifier.size(24.dp))
             Spacer(Modifier.width(8.dp))
             Text(
@@ -731,7 +911,7 @@ fun ChannelTile(ch: Channel, actions: Actions, width: Int = CHANNEL_COL, state: 
                 modifier = Modifier.weight(1f)
             )
             if (state != null && ch.name in state.favorites) {
-                Icon(Icons.Filled.Star, contentDescription = "Favorite", tint = Color(0xFFFFD54F), modifier = Modifier.size(14.dp))
+                Icon(Icons.Filled.Favorite, contentDescription = "Favorite", tint = Accent, modifier = Modifier.size(14.dp))
             }
         }
     }
@@ -746,15 +926,24 @@ fun ProgramTile(
     isCurrent: Boolean,
     actions: Actions
 ) {
+    val focusState = LocalAppState.current
     Surface(
         onClick = { actions.onOpenFullscreen(ch) },
         modifier = Modifier
             .offset(x = left.dp)
             .width((width - 3f).dp)
             .height(ROW_HEIGHT.dp)
-            .onFocusChanged { if (it.isFocused) actions.onPreview(ch) },
+            .onFocusChanged {
+                if (it.isFocused) {
+                    focusState?.focused = ch
+                    if (focusState?.selected == null) actions.onPreview(ch)
+                }
+            },
         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
-        colors = ClickableSurfaceDefaults.colors(containerColor = CardBg, focusedContainerColor = CardFocus),
+        colors = ClickableSurfaceDefaults.colors(
+            containerColor = if (isCurrent) Color(0xFF3A3A40) else CardBg,
+            focusedContainerColor = if (isCurrent) Color(0xFF4A4A52) else CardFocus
+        ),
         border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(3.dp, Accent))),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.04f)
     ) {
@@ -773,14 +962,56 @@ fun ProgramTile(
 @Composable
 fun UrlField(title: String, value: String, placeholder: String, onChange: (String) -> Unit) {
     Text(title, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-    OutlinedTextField(
-        value = value,
-        onValueChange = onChange,
-        placeholder = { Text(placeholder, color = TextMuted) },
-        textStyle = TextStyle(color = TextPrimary, fontSize = 14.sp),
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth()
-    )
+    // Shown as a plain row so moving through the list never opens the keyboard; OK on a row starts editing.
+    var editing by remember { mutableStateOf(false) }
+    var refocus by remember { mutableStateOf(false) }
+    var hadFocus by remember { mutableStateOf(false) }
+    val fieldFocus = remember { FocusRequester() }
+    val rowFocus = remember { FocusRequester() }
+    if (editing) {
+        OutlinedTextField(
+            value = value,
+            onValueChange = onChange,
+            placeholder = { Text(placeholder, color = TextMuted) },
+            textStyle = TextStyle(color = TextPrimary, fontSize = 14.sp),
+            singleLine = true,
+            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Done),
+            keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { editing = false; refocus = true }),
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusRequester(fieldFocus)
+                .onFocusChanged {
+                    if (it.isFocused) hadFocus = true
+                    else if (hadFocus) { hadFocus = false; editing = false }
+                }
+        )
+        LaunchedEffect(Unit) { fieldFocus.requestFocus() }
+    } else {
+        Surface(
+            onClick = { editing = true },
+            modifier = Modifier.fillMaxWidth().focusRequester(rowFocus),
+            shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
+            colors = ClickableSurfaceDefaults.colors(containerColor = CardBg, focusedContainerColor = CardFocus),
+            border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(3.dp, Accent))),
+            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.0f)
+        ) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 14.dp)) {
+                Text(
+                    if (value.isBlank()) placeholder else value,
+                    color = if (value.isBlank()) TextMuted else TextPrimary,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        LaunchedEffect(refocus) {
+            if (refocus) {
+                refocus = false
+                try { rowFocus.requestFocus() } catch (e: Exception) { }
+            }
+        }
+    }
 }
 
 @Composable
@@ -852,6 +1083,18 @@ fun SettingsScreen(state: IptvState, actions: Actions) {
         }
         Spacer(Modifier.height(8.dp))
         var vlcCache by remember { mutableStateOf(retryPrefs.getInt("vlc_cache_ms", 5000)) }
+        val hideCtx = LocalContext.current
+        Text("Hidden channels", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "${state.hidden.size} channels and ${state.hiddenGroups.size} categories hidden. Long-press a channel or category in the guide to hide it.",
+                color = TextMuted,
+                fontSize = 13.sp,
+                modifier = Modifier.weight(1f)
+            )
+            TvButton("Show all") { unhideAll(hideCtx, state) }
+        }
+        Spacer(Modifier.height(8.dp))
         Text("Theme", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
         var theme by remember { mutableStateOf(retryPrefs.getString("theme", "pink") ?: "pink") }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -898,6 +1141,7 @@ fun FullscreenControls(
     programTitle: String, programTime: String,
     isFavorite: Boolean, onToggleFavorite: () -> Unit,
     hasLast: Boolean, onLast: () -> Unit,
+    suspended: Boolean = false, onOpenMini: () -> Unit = {},
     onExit: () -> Unit
 ) {
     var show by remember { mutableStateOf(false) }
@@ -917,7 +1161,8 @@ fun FullscreenControls(
             show = false
         }
     }
-    LaunchedEffect(show) {
+    LaunchedEffect(show, suspended) {
+        if (suspended) return@LaunchedEffect
         if (show) { try { firstButton.requestFocus() } catch (e: Exception) {} }
         else { try { boxFocus.requestFocus() } catch (e: Exception) {} }
     }
@@ -929,12 +1174,14 @@ fun FullscreenControls(
             .focusable()
             .onKeyEvent { ev ->
                 // Back is never swallowed here, so one press always leaves full screen.
-                if (ev.key == Key.Back || ev.key == Key.Escape) false
+                if (ev.key == Key.Back || ev.key == Key.Escape || suspended) false
+                else if (ev.type == KeyEventType.KeyDown && !show &&
+                    (ev.key == Key.DirectionUp || ev.key == Key.DirectionDown)) { onOpenMini(); true }
                 else if (ev.type == KeyEventType.KeyDown && !show) { show = true; bump++; true }
                 else false
             }
     ) {
-        if (show) {
+        if (show && !suspended) {
             Box(
                 Modifier
                     .align(Alignment.BottomCenter)
@@ -968,6 +1215,16 @@ fun FullscreenControls(
                             TvButton(if (subs.isEmpty()) "Subtitles" else subs) { subs = vlc.cycleSubtitles(); bump++ }
                             TvButton(if (quality.isEmpty()) "Quality" else quality) { quality = vlc.cycleQuality(); bump++ }
                             TvButton(if (aspect.isEmpty()) "Aspect ratio" else aspect) { aspect = vlc.cycleAspect(); bump++ }
+                            val st = LocalAppState.current
+                            if (st != null) {
+                                val mins = listOf(0, 30, 60, 90)
+                                TvButton(if (st.sleepStep == 0) "Sleep timer: Off" else "Sleep timer: ${mins[st.sleepStep]} min") {
+                                    st.sleepStep = (st.sleepStep + 1) % mins.size
+                                    st.sleepAt = if (st.sleepStep == 0) 0L else System.currentTimeMillis() + mins[st.sleepStep] * 60_000L
+                                    bump++
+                                }
+                                TvButton("Stats: " + if (st.showStats) "On" else "Off") { st.showStats = !st.showStats; bump++ }
+                            }
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1018,5 +1275,85 @@ private fun RoundIcon(onClick: () -> Unit, content: @Composable () -> Unit) {
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.1f)
     ) {
         Box(Modifier.size(52.dp), contentAlignment = Alignment.Center) { content() }
+    }
+}
+
+
+/** YouTube TV-style channel strip over the video: browse channels and switch without leaving full screen. */
+@Composable
+fun MiniGuide(state: IptvState, actions: Actions, onClose: () -> Unit) {
+    BackHandler { onClose() }
+    val channels = state.channels
+    val curIdx = channels.indexOfFirst { it.url == state.selected?.url }.coerceAtLeast(0)
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val focus = remember { FocusRequester() }
+    var bump by remember { mutableStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        listState.scrollToItem((curIdx - 1).coerceAtLeast(0))
+        delay(80)
+        try { focus.requestFocus() } catch (e: Exception) {}
+    }
+    LaunchedEffect(bump) {
+        delay(8000)
+        onClose()
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        Column(
+            Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xF0000000))))
+                .padding(top = 48.dp, bottom = 24.dp)
+        ) {
+            Text(
+                "Channels",
+                color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(start = 48.dp, bottom = 10.dp)
+            )
+            LazyRow(
+                state = listState,
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 48.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                itemsIndexed(channels) { i, ch ->
+                    val now = nowAndNext(programsFor(state, ch)).first
+                    Surface(
+                        onClick = { actions.onOpenFullscreen(ch); onClose() },
+                        modifier = Modifier
+                            .width(230.dp)
+                            .height(92.dp)
+                            .then(if (i == curIdx) Modifier.focusRequester(focus) else Modifier)
+                            .onFocusChanged { if (it.isFocused) bump++ },
+                        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(12.dp)),
+                        colors = ClickableSurfaceDefaults.colors(
+                            containerColor = if (i == curIdx) CardFocus else CardBg,
+                            focusedContainerColor = CardFocus
+                        ),
+                        border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(3.dp, Color.White))),
+                        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.06f)
+                    ) {
+                        Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.Center) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                AsyncImage(model = ch.logo, contentDescription = ch.name, modifier = Modifier.size(22.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    ch.name, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f)
+                                )
+                                if (i == curIdx) Box(Modifier.size(8.dp).clip(CircleShape).background(Accent))
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                now?.title ?: "No program information",
+                                color = TextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                            if (now != null) Text(fmt(now.start) + " - " + fmt(now.stop), color = TextMuted, fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+        }
     }
 }

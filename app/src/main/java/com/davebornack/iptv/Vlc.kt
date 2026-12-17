@@ -41,6 +41,15 @@ class VlcController(
     private var pending: Runnable? = null
     private var attempts = 0
     @Volatile private var lastProgress = System.currentTimeMillis()
+    // Stopping the old stream can block for seconds on a slow network close, so switching runs off the main thread.
+    private val io = java.util.concurrent.Executors.newSingleThreadExecutor()
+    @Volatile private var startGen = 0
+    // Playback waits until the video surface is attached and laid out; starting earlier makes VLC fail to open its video output.
+    @Volatile private var ready = false
+    private var pendingUrl: String? = null
+    private var attachedLayout: VLCVideoLayout? = null
+    @Volatile private var voutCount = 0
+    private var recoveries = 0
 
     /** Frozen-stream watchdog: if playback should be running but no time has advanced for a while, reconnect. */
     private val watchdog = object : Runnable {
@@ -57,11 +66,32 @@ class VlcController(
         }
     }
 
+    /** If video never appeared after playback started (video output failed to open), re-attach the surface once or twice. */
+    private val voutCheck = Runnable {
+        if (currentUrl != null && !paused && voutCount == 0 && mediaPlayer.videoTracksCount > 0 && recoveries < 2) {
+            recoveries++
+            val l = attachedLayout
+            if (l != null) {
+                try {
+                    mediaPlayer.detachViews()
+                    mediaPlayer.attachViews(l, null, false, false)
+                } catch (e: Exception) {
+                }
+            }
+        }
+    }
+
     init {
         handler.postDelayed(watchdog, 3000)
         mediaPlayer.setEventListener { event ->
             when (event.type) {
-                MediaPlayer.Event.Playing -> { attempts = 0; lastProgress = System.currentTimeMillis() }
+                MediaPlayer.Event.Playing -> {
+                    attempts = 0
+                    lastProgress = System.currentTimeMillis()
+                    handler.removeCallbacks(voutCheck)
+                    handler.postDelayed(voutCheck, 4000)
+                }
+                MediaPlayer.Event.Vout -> voutCount = event.voutCount
                 MediaPlayer.Event.TimeChanged -> lastProgress = System.currentTimeMillis()
                 MediaPlayer.Event.EncounteredError -> handler.post { retry() }
                 MediaPlayer.Event.EndReached -> handler.post { retry() }
@@ -71,13 +101,37 @@ class VlcController(
 
     fun attach(layout: VLCVideoLayout) {
         mediaPlayer.attachViews(layout, null, false, false)
+        attachedLayout = layout
+        // Wait until the view has a size and a window, then a short moment for its surface to exist.
+        val check = object : Runnable {
+            override fun run() {
+                if (attachedLayout !== layout) return
+                if (layout.width > 0 && layout.height > 0 && layout.isAttachedToWindow) {
+                    handler.postDelayed({
+                        if (attachedLayout === layout) {
+                            ready = true
+                            pendingUrl?.let { u -> pendingUrl = null; play(u) }
+                        }
+                    }, 400)
+                } else {
+                    handler.postDelayed(this, 100)
+                }
+            }
+        }
+        handler.post(check)
     }
 
     fun detach() {
+        ready = false
+        attachedLayout = null
         mediaPlayer.detachViews()
     }
 
     fun play(url: String) {
+        if (!ready) {
+            pendingUrl = url
+            return
+        }
         cancelPending()
         attempts = 0
         currentUrl = url
@@ -92,9 +146,18 @@ class VlcController(
         media.addOption(":live-caching=$cache")
         media.addOption(":http-reconnect")
         lastProgress = System.currentTimeMillis()
-        mediaPlayer.media = media
-        media.release()
-        mediaPlayer.play()
+        voutCount = 0
+        recoveries = 0
+        val gen = ++startGen
+        io.execute {
+            try {
+                if (gen != startGen) { media.release(); return@execute }
+                mediaPlayer.media = media
+                media.release()
+                mediaPlayer.play()
+            } catch (e: Exception) {
+            }
+        }
     }
 
     /** Same retry settings as the ExoPlayer engine. */
@@ -161,12 +224,14 @@ class VlcController(
     }
 
     fun release() {
+        startGen++
         handler.removeCallbacks(watchdog)
         cancelPending()
         mediaPlayer.stop()
         mediaPlayer.detachViews()
         mediaPlayer.release()
         libVlc.release()
+        io.shutdown()
     }
 }
 
