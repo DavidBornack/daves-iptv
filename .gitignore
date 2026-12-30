@@ -11,3 +11,9 @@ local.properties
 *.bak*
 *.part
 .DS_Store
+
+# device logs captured while debugging (contain device/account details)
+busy.txt
+logcat.txt
+rewind.txt
+windows.txt

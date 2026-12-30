@@ -54,6 +54,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
@@ -95,6 +96,8 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.rememberCoroutineScope
 
 // Palette: black base with a Plex-style yellow accent.
 val AppBg = Color(0xFF0B0B0C)
@@ -148,6 +151,8 @@ class IptvState {
     var selected by mutableStateOf<Channel?>(null)
     /** Channel highlighted in the guide. The preview keeps playing [selected] until the user presses OK. */
     var focused by mutableStateOf<Channel?>(null)
+    /** True while the guide is jumping to a row; focus moves then must not start playback. */
+    var jumping by mutableStateOf(false)
     var fullscreen by mutableStateOf(false)
     var status by mutableStateOf("")
     var bufferPreset by mutableStateOf(1)
@@ -328,7 +333,13 @@ fun AppScreen(state: IptvState, player: ExoPlayer, actions: Actions) {
             rightTarget = if (state.previewRect != null && state.selected != null && !state.fullscreen) state.previewFocus else null
         )
         Box(Modifier.weight(1f).fillMaxHeight().padding(21.dp)) {
-            when (section) {
+            if (state.sources.isEmpty() && section == Section.GUIDE) {
+                Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("No sources yet", color = TextPrimary, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(8.dp))
+                    Text("Open Settings in the left menu and choose Add source to enter your playlist and guide URLs.", color = TextMuted, fontSize = 15.sp)
+                }
+            } else when (section) {
                 Section.LIVE -> LiveScreen(state, player, actions)
                 Section.GUIDE -> GuideScreen(state, player, actions)
                 Section.SETTINGS -> SettingsScreen(state, actions)
@@ -436,10 +447,10 @@ fun Rail(
             shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(12.dp)),
             colors = ClickableSurfaceDefaults.colors(
                 containerColor = Color.Transparent,
-                focusedContainerColor = CardFocus
+                focusedContainerColor = FocusFill
             ),
-            border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(3.dp, Accent))),
-            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f)
+            border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(3.dp, Color.White))),
+            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.08f)
         ) {
             Row(
                 Modifier.fillMaxSize().padding(horizontal = 12.dp),
@@ -458,10 +469,10 @@ fun Rail(
             shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(12.dp)),
             colors = ClickableSurfaceDefaults.colors(
                 containerColor = Color.Transparent,
-                focusedContainerColor = CardFocus
+                focusedContainerColor = FocusFill
             ),
-            border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(3.dp, Accent))),
-            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f)
+            border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(3.dp, Color.White))),
+            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.08f)
         ) {
             Row(
                 Modifier.fillMaxSize().padding(horizontal = 12.dp),
@@ -480,10 +491,10 @@ fun Rail(
             shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(12.dp)),
             colors = ClickableSurfaceDefaults.colors(
                 containerColor = Color.Transparent,
-                focusedContainerColor = CardFocus
+                focusedContainerColor = FocusFill
             ),
-            border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(3.dp, Accent))),
-            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f)
+            border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(3.dp, Color.White))),
+            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.08f)
         ) {
             Row(
                 Modifier.fillMaxSize().padding(horizontal = 12.dp),
@@ -501,25 +512,27 @@ fun Rail(
 
 @Composable
 fun RailItem(label: String, icon: ImageVector, isSelected: Boolean, expanded: Boolean, onClick: () -> Unit) {
+    var itemFocused by remember { mutableStateOf(false) }
+    val itemColor = if (itemFocused) Color.White else if (isSelected) Accent else TextPrimary
     Surface(
         onClick = onClick,
-        modifier = Modifier.fillMaxWidth().height(42.dp),
+        modifier = Modifier.fillMaxWidth().height(42.dp).onFocusChanged { itemFocused = it.isFocused },
         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(12.dp)),
         colors = ClickableSurfaceDefaults.colors(
             containerColor = if (isSelected) CardBg else Color.Transparent,
-            focusedContainerColor = CardFocus
+            focusedContainerColor = FocusFill
         ),
-        border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(3.dp, Accent))),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f)
+        border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(3.dp, Color.White))),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.08f)
     ) {
         Row(
             Modifier.fillMaxSize().padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(imageVector = icon, contentDescription = label, tint = TextPrimary)
+            Icon(imageVector = icon, contentDescription = label, tint = itemColor)
             if (expanded) {
                 Spacer(Modifier.width(10.5.dp))
-                Text(label, color = TextPrimary, fontSize = 13.5.sp, maxLines = 1)
+                Text(label, color = itemColor, fontSize = 13.5.sp, maxLines = 1, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal)
             }
         }
     }
@@ -659,6 +672,9 @@ fun LiveScreen(state: IptvState, player: ExoPlayer, actions: Actions) {
 private const val MINUTE_DP = 3f        // width of one minute on the timeline
 private const val CHANNEL_COL = 153      // width of the fixed channel column
 private const val ROW_HEIGHT = 40        // height of one channel row
+/** Solid fill for whatever currently has the remote's cursor. */
+val FocusFill = Color(0xFF2F7DE1)
+
 private const val WINDOW_MINUTES = 360   // timeline length: six hours
 
 @Composable
@@ -761,6 +777,31 @@ fun GuideScreen(state: IptvState, player: ExoPlayer, actions: Actions) {
             else -> allowed.filter { it.group == state.guideCategory }
         }
 
+        // Jumping around a long list: Back goes to the top first; Rewind / Fast-forward move a page at a time.
+        val jumpScope = rememberCoroutineScope()
+        val jumpFocus = remember { FocusRequester() }
+        var jumpIdx by remember { mutableStateOf(-1) }
+        fun jumpTo(target: Int) {
+            if (shown.isEmpty()) return
+            val t = target.coerceIn(0, shown.lastIndex)
+            jumpScope.launch {
+                state.jumping = true
+                listState.scrollToItem(t)
+                jumpIdx = t
+                delay(120)
+                try { jumpFocus.requestFocus() } catch (e: Exception) { }
+                delay(250)
+                jumpIdx = -1
+                state.jumping = false
+            }
+        }
+        fun focusedIndex(): Int {
+            val f = state.focused
+            val i = if (f != null) shown.indexOf(f) else -1
+            return if (i >= 0) i else listState.firstVisibleItemIndex
+        }
+        var backEaten by remember { mutableStateOf(false) }
+
         // When leaving fullscreen, put focus back on the channel that is playing.
         var wasFullscreen by remember { mutableStateOf(state.fullscreen) }
         LaunchedEffect(state.fullscreen) {
@@ -802,13 +843,35 @@ fun GuideScreen(state: IptvState, player: ExoPlayer, actions: Actions) {
         }
 
         LazyColumn(
-            Modifier.fillMaxSize(),
+            Modifier.fillMaxSize().onPreviewKeyEvent { ev ->
+                when (ev.key) {
+                    Key.Back -> {
+                        if (ev.type == KeyEventType.KeyDown && !state.fullscreen && focusedIndex() > 0) {
+                            backEaten = true
+                            jumpTo(0)
+                            true
+                        } else if (ev.type == KeyEventType.KeyUp && backEaten) {
+                            backEaten = false
+                            true
+                        } else false
+                    }
+                    Key.MediaRewind, Key.MediaFastForward, Key.PageUp, Key.PageDown -> {
+                        if (ev.type == KeyEventType.KeyDown && !state.fullscreen) {
+                            val page = maxOf(4, listState.layoutInfo.visibleItemsInfo.size - 1)
+                            val up = ev.key == Key.MediaRewind || ev.key == Key.PageUp
+                            jumpTo(focusedIndex() + if (up) -page else page)
+                        }
+                        ev.type == KeyEventType.KeyDown || ev.type == KeyEventType.KeyUp
+                    }
+                    else -> false
+                }
+            },
             state = listState,
             contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 8.dp, top = 4.dp, bottom = 4.dp)
         ) {
-            items(shown) { ch ->
+            itemsIndexed(shown) { idx, ch ->
                 Row(Modifier.padding(bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    ChannelTile(ch, actions, channelCol, state, state.channels.indexOf(ch) + 1, if (ch == state.selected) playingFocus else null)
+                    ChannelTile(ch, actions, channelCol, state, state.channels.indexOf(ch) + 1, if (idx == jumpIdx) jumpFocus else if (ch == state.selected) playingFocus else null)
                     Box(Modifier.weight(1f).horizontalScroll(scroll)) {
                         Box(Modifier.width(timelineWidth).height(ROW_HEIGHT.dp)) {
                             programsFor(state, ch).forEach { p ->
@@ -842,29 +905,30 @@ fun GuideScreen(state: IptvState, player: ExoPlayer, actions: Actions) {
 
 @Composable
 fun CategoryChip(label: String, selected: Boolean, onLongClick: (() -> Unit)? = null, onClick: () -> Unit) {
-    val lerp = androidx.compose.ui.graphics.lerp(CardBg, Accent, 0.3f)
-    val lerpFocus = androidx.compose.ui.graphics.lerp(CardFocus, Accent, 0.4f)
+    var chipFocused by remember { mutableStateOf(false) }
+    // Selected = where you are (tinted chip, blue bold text). Focused = where the cursor is (solid blue, white outline).
+    val tint = androidx.compose.ui.graphics.lerp(CardBg, Accent, 0.18f)
     Surface(
         onClick = onClick,
         onLongClick = onLongClick,
+        modifier = Modifier.onFocusChanged { chipFocused = it.isFocused },
         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(16.dp)),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (selected) lerp else CardBg,
-            focusedContainerColor = if (selected) lerpFocus else CardFocus
+            containerColor = if (selected) tint else CardBg,
+            focusedContainerColor = FocusFill
         ),
-        // Selected chip: accent outline with white text. Focused chip: white outline.
         border = ClickableSurfaceDefaults.border(
-            border = if (selected) Border(BorderStroke(2.dp, Accent)) else Border.None,
-            focusedBorder = Border(BorderStroke(2.dp, Color.White))
+            border = Border.None,
+            focusedBorder = Border(BorderStroke(3.dp, Color.White))
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f)
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.1f)
     ) {
         Box(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
             Text(
                 label,
-                color = Color.White,
+                color = if (chipFocused) Color.White else if (selected) Accent else TextPrimary,
                 fontSize = 12.sp,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                fontWeight = if (selected || chipFocused) FontWeight.Bold else FontWeight.Normal,
                 maxLines = 1
             )
         }
@@ -885,7 +949,7 @@ fun ChannelTile(ch: Channel, actions: Actions, width: Int = CHANNEL_COL, state: 
             .onFocusChanged {
                 if (it.isFocused) {
                     focusState?.focused = ch
-                    if (focusState?.selected == null) actions.onPreview(ch)
+                    if (focusState?.selected == null && focusState?.jumping != true) actions.onPreview(ch)
                 }
             },
         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
@@ -936,7 +1000,7 @@ fun ProgramTile(
             .onFocusChanged {
                 if (it.isFocused) {
                     focusState?.focused = ch
-                    if (focusState?.selected == null) actions.onPreview(ch)
+                    if (focusState?.selected == null && focusState?.jumping != true) actions.onPreview(ch)
                 }
             },
         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
@@ -1151,6 +1215,9 @@ fun FullscreenControls(
     var subs by remember { mutableStateOf("") }
     var quality by remember { mutableStateOf("") }
     var aspect by remember { mutableStateOf("") }
+    var note by remember { mutableStateOf("") }
+    LaunchedEffect(note) { if (note.isNotEmpty()) { delay(3000); note = "" } }
+    fun seek(ms: Long) { note = vlc.seekBy(ms) }
     val boxFocus = remember { FocusRequester() }
     val firstButton = remember { FocusRequester() }
 
@@ -1175,6 +1242,13 @@ fun FullscreenControls(
             .onKeyEvent { ev ->
                 // Back is never swallowed here, so one press always leaves full screen.
                 if (ev.key == Key.Back || ev.key == Key.Escape || suspended) false
+                else if (ev.key == Key.MediaRewind || ev.key == Key.MediaFastForward) {
+                    if (ev.type == KeyEventType.KeyDown) {
+                        seek(if (ev.key == Key.MediaRewind) -10_000L else 10_000L)
+                        show = true; bump++
+                    }
+                    true
+                }
                 else if (ev.type == KeyEventType.KeyDown && !show &&
                     (ev.key == Key.DirectionUp || ev.key == Key.DirectionDown)) { onOpenMini(); true }
                 else if (ev.type == KeyEventType.KeyDown && !show) { show = true; bump++; true }
@@ -1206,6 +1280,12 @@ fun FullscreenControls(
                     }
                 }
                 Column(Modifier.align(Alignment.BottomEnd), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (note.isNotEmpty()) {
+                        Text(note, color = TextPrimary, fontSize = 13.sp)
+                    }
+                    if (vlc.behindLive) {
+                        Text("Replay - press 10 \u25B6 to catch up to live", color = Accent, fontSize = 13.sp)
+                    }
                     if (gearOpen) {
                         Column(
                             Modifier.clip(RoundedCornerShape(14.dp)).background(Color(0xF2111113)).padding(10.dp),
@@ -1239,6 +1319,12 @@ fun FullscreenControls(
                                     }
                                 }
                             }
+                        }
+                        RoundIcon({ seek(-10_000L); bump++ }) {
+                            Text("\u25C0 10", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                        RoundIcon({ seek(10_000L); bump++ }) {
+                            Text("10 \u25B6", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                         }
                         if (hasLast) {
                             RoundIcon({ onLast(); bump++ }) {

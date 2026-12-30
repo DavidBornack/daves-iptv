@@ -3,6 +3,7 @@ package com.davebornack.iptv
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -23,15 +24,8 @@ data class SourceData(
     val guide: Map<String, List<Program>>
 )
 
-/**
- * Placeholders used only on the first launch, before anything is saved.
- * Replace the example.com URLs here, or (better) enter the real ones in Settings,
- * which keeps your access tokens out of the source code.
- */
-val DEFAULT_SOURCES = listOf(
-    Source("main", "Main", "https://example.com/main.m3u", "https://example.com/main.xml"),
-    Source("hot", "Hot", "https://example.com/hot.m3u", "https://example.com/hot.xml")
-)
+/** No sources are built in. Add your own playlist and guide URLs in Settings. */
+val DEFAULT_SOURCES: List<Source> = emptyList()
 
 object Sources {
     private const val KEY = "sources_json"
@@ -52,7 +46,7 @@ object Sources {
             val oldPlaylist = prefs.getString("playlist_url", "").orEmpty()
             val oldEpg = prefs.getString("epg_url", "").orEmpty()
             if (oldPlaylist.isNotBlank()) {
-                listOf(Source("main", "Main", oldPlaylist, oldEpg), DEFAULT_SOURCES[1])
+                listOf(Source("main", "Main", oldPlaylist, oldEpg))
             } else {
                 DEFAULT_SOURCES
             }
@@ -92,13 +86,13 @@ object Sources {
         }
     }
 
-    /** True when any source's guide file is missing or more than an hour old. */
+    /** True when any source's playlist is missing or its guide is older than that source's own refresh interval. */
     fun isStale(ctx: Context, state: IptvState): Boolean {
         val now = System.currentTimeMillis()
         return state.sources.any { s ->
             hasRealUrl(s.playlistUrl) &&
                 (!playlistFile(ctx, s.id).exists() ||
-                    (hasRealUrl(s.epgUrl) && now - guideFile(ctx, s.id).lastModified() > 3_600_000L))
+                    (hasRealUrl(s.epgUrl) && now - guideFile(ctx, s.id).lastModified() > s.refreshMinutes * 60_000L))
         }
     }
 
@@ -110,17 +104,60 @@ object Sources {
         return if (names.isEmpty()) "" else " - no guide URL: " + names.joinToString(", ")
     }
 
-    /** Reads every source's saved files from disk into [state]. */
+    private val loadMutex = kotlinx.coroutines.sync.Mutex()
+    private class ParsedGuide(val sig: String, val at: Long, val data: Map<String, List<Program>>)
+    private val guideCache = HashMap<String, ParsedGuide>()
+
+    /** Reads every source's saved files from disk into [state]. Only one load runs at a time. */
     suspend fun loadFromDisk(ctx: Context, state: IptvState) {
+        loadMutex.withLock { loadFromDiskNow(ctx, state) }
+    }
+
+    private suspend fun loadFromDiskNow(ctx: Context, state: IptvState) {
         val now = System.currentTimeMillis()
+        if (state.status.isBlank() || state.status.startsWith("Loading")) state.status = "Loading guide..."
         val data = withContext(Dispatchers.IO) {
+            val chansById = state.sources.associate { s ->
+                val pl = playlistFile(ctx, s.id)
+                s.id to (if (pl.exists()) M3uParser.parse(pl.readText()) else emptyList())
+            }
+            // Show the channels right away; the guide fills in when it has been read.
+            state.sourceData = state.sources.associate { src ->
+                src.id to SourceData(chansById[src.id] ?: emptyList(), state.sourceData[src.id]?.guide ?: emptyMap())
+            }
+            // Sources that share one guide URL share one parse: wanted ids are the union of their playlists.
+            val unionWanted = HashMap<String, HashSet<String>>()
+            val unionChans = HashMap<String, MutableList<Channel>>()
+            for (s in state.sources) {
+                val set = unionWanted.getOrPut(s.epgUrl) { HashSet() }
+                unionChans.getOrPut(s.epgUrl) { mutableListOf() }.addAll(chansById[s.id] ?: emptyList())
+                for (c in chansById[s.id] ?: emptyList()) {
+                    c.tvgId.let { if (!it.isNullOrEmpty()) set.add(it) }
+                    c.name.let { if (!it.isNullOrEmpty()) set.add(it) }
+                }
+            }
+            val parsedByUrl = HashMap<String, Map<String, List<Program>>>()
             state.sources.associate { s ->
                 val pl = playlistFile(ctx, s.id)
                 val gd = guideFile(ctx, s.id)
-                val chans = if (pl.exists()) M3uParser.parse(pl.readText()) else emptyList()
+                val chans = chansById[s.id] ?: emptyList()
                 val progs: Map<String, List<Program>> = if (gd.exists()) {
                     try {
-                        gd.inputStream().use { XmltvParser.parse(it, now) }
+                        parsedByUrl.getOrPut(s.epgUrl) {
+                            val wanted = unionWanted[s.epgUrl] ?: HashSet()
+                            val sig = "${gd.absolutePath}|${gd.lastModified()}|${gd.length()}|${wanted.hashCode()}|m2"
+                            val cached = guideCache[s.epgUrl]
+                            if (cached != null && cached.sig == sig && now - cached.at < 30 * 60_000L) {
+                                android.util.Log.i("IptvSources", "${s.name}: guide unchanged, reusing last parse")
+                                cached.data
+                            } else {
+                                val t0 = System.currentTimeMillis()
+                                val parsed = gd.inputStream().use { FastXmltv.parse(it, now, wanted, unionChans[s.epgUrl] ?: emptyList()) }
+                                android.util.Log.i("IptvSources", "${s.name}: guide parsed in ${System.currentTimeMillis() - t0} ms (${gd.length() / 1024} KB, ${wanted.size} wanted ids)")
+                                guideCache[s.epgUrl] = ParsedGuide(sig, now, parsed)
+                                parsed
+                            }
+                        }
                     } catch (e: Exception) {
                         android.util.Log.w("IptvSources", "${s.name}: guide parse failed: ${e.javaClass.simpleName}: ${e.message}")
                         emptyMap()
@@ -145,7 +182,7 @@ object Sources {
     }
 
     /** Downloads one source's playlist and guide. Returns a list of problems (empty on success). */
-    private suspend fun refreshOne(ctx: Context, src: Source): List<String> {
+    private suspend fun refreshOne(ctx: Context, src: Source, sameGuideAs: Source? = null): List<String> {
         val problems = mutableListOf<String>()
         try {
             withContext(Dispatchers.IO) { downloadTo(src.playlistUrl, playlistFile(ctx, src.id)) }
@@ -155,7 +192,15 @@ object Sources {
         }
         if (hasRealUrl(src.epgUrl)) {
             try {
-                withContext(Dispatchers.IO) { downloadTo(src.epgUrl, guideFile(ctx, src.id)) }
+                withContext(Dispatchers.IO) {
+                    val sib = if (sameGuideAs != null) guideFile(ctx, sameGuideAs.id) else null
+                    val dst = guideFile(ctx, src.id)
+                    if (sib != null && sib.exists() && System.currentTimeMillis() - sib.lastModified() < 10 * 60_000L) {
+                        sib.copyTo(dst, overwrite = true) // same guide URL, just downloaded: copy instead of downloading again
+                    } else {
+                        downloadTo(src.epgUrl, dst)
+                    }
+                }
             } catch (e: Exception) {
                 android.util.Log.w("IptvSources", "${src.name}: guide download failed: ${e.javaClass.simpleName}: ${e.message}")
                 problems += "${src.name} guide: ${e.message}"
@@ -169,10 +214,12 @@ object Sources {
         state.status = "Updating..."
         val problems = mutableListOf<String>()
         var attempted = 0
+        val seenGuides = HashMap<String, Source>()
         for (s in state.sources) {
             if (!hasRealUrl(s.playlistUrl)) continue
             attempted++
-            problems += refreshOne(ctx, s)
+            problems += refreshOne(ctx, s, seenGuides[s.epgUrl])
+            if (hasRealUrl(s.epgUrl) && s.epgUrl !in seenGuides) seenGuides[s.epgUrl] = s
         }
         loadFromDisk(ctx, state)
         state.status = when {
@@ -194,9 +241,11 @@ object Sources {
             }
             if (due.isEmpty()) continue
             val problems = mutableListOf<String>()
+            val seenGuides = HashMap<String, Source>()
             for (src in due) {
                 last[src.id] = now
-                problems += refreshOne(ctx, src)
+                problems += refreshOne(ctx, src, seenGuides[src.epgUrl])
+                if (hasRealUrl(src.epgUrl) && src.epgUrl !in seenGuides) seenGuides[src.epgUrl] = src
             }
             loadFromDisk(ctx, state)
             state.status = if (problems.isEmpty()) "Updated ${fmt(now)}" + missingGuideNote(state) else "Update failed - " + problems.joinToString("; ")

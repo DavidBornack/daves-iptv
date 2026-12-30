@@ -35,6 +35,14 @@ class VlcController(
     private val prefs: SharedPreferences
 ) {
     private val libVlc = LibVLC(context, arrayListOf<String>())
+    // Rewind buffer: while a channel plays, libVLC records the same stream (one connection) into this cache folder.
+    // Rewinding replays that recording from an earlier point; going back to live reconnects to the channel.
+    private val timeshiftDir = java.io.File(context.cacheDir, "rewind").apply { mkdirs() }
+    @Volatile private var recording = false
+    private var recStartPlayerTime = 0L
+    /** True while replaying from the recording instead of watching live. */
+    var behindLive by mutableStateOf(false)
+    private val timeshiftMaxBytes = 700L * 1024 * 1024
     val mediaPlayer = MediaPlayer(libVlc)
     private val handler = Handler(Looper.getMainLooper())
     private var currentUrl: String? = null
@@ -62,9 +70,17 @@ class VlcController(
                 state.status = "Stream stalled - reconnecting"
                 retry()
             }
+            // Keep the rewind buffer from filling the Stick's storage: restart the stream (empty buffer) when it gets too big.
+            if (url != null && !paused && !behindLive && pending == null && timeshiftBytes() > timeshiftMaxBytes) {
+                state.status = "Rewind buffer reset"
+                start(url)
+            }
             handler.postDelayed(this, 3000)
         }
     }
+
+    private fun timeshiftBytes(): Long =
+        try { timeshiftDir.listFiles()?.sumOf { it.length() } ?: 0L } catch (e: Exception) { 0L }
 
     /** If video never appeared after playback started (video output failed to open), re-attach the surface once or twice. */
     private val voutCheck = Runnable {
@@ -82,10 +98,12 @@ class VlcController(
     }
 
     init {
+        try { timeshiftDir.listFiles()?.forEach { it.delete() } } catch (e: Exception) { }
         handler.postDelayed(watchdog, 3000)
         mediaPlayer.setEventListener { event ->
             when (event.type) {
                 MediaPlayer.Event.Playing -> {
+                    if (!behindLive && !recording) startRecording()
                     attempts = 0
                     lastProgress = System.currentTimeMillis()
                     handler.removeCallbacks(voutCheck)
@@ -94,7 +112,7 @@ class VlcController(
                 MediaPlayer.Event.Vout -> voutCount = event.voutCount
                 MediaPlayer.Event.TimeChanged -> lastProgress = System.currentTimeMillis()
                 MediaPlayer.Event.EncounteredError -> handler.post { retry() }
-                MediaPlayer.Event.EndReached -> handler.post { retry() }
+                MediaPlayer.Event.EndReached -> handler.post { if (behindLive) goLive() else retry() }
             }
         }
     }
@@ -145,6 +163,9 @@ class VlcController(
         media.addOption(":network-caching=$cache")
         media.addOption(":live-caching=$cache")
         media.addOption(":http-reconnect")
+        recording = false
+        behindLive = false
+        try { timeshiftDir.listFiles()?.forEach { it.delete() } } catch (e: Exception) { }
         lastProgress = System.currentTimeMillis()
         voutCount = 0
         recoveries = 0
@@ -186,6 +207,66 @@ class VlcController(
     }
 
     var paused by mutableStateOf(false)
+
+    private fun startRecording() {
+        try {
+            val ok = mediaPlayer.record(timeshiftDir.absolutePath)
+            recording = ok
+            recStartPlayerTime = mediaPlayer.time.coerceAtLeast(0L)
+            android.util.Log.i("IptvRewind", "record started ok=$ok at playerTime=$recStartPlayerTime")
+        } catch (e: Exception) {
+            android.util.Log.w("IptvRewind", "record failed: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    /** Returns to the live channel after a replay. */
+    fun goLive() {
+        val url = currentUrl ?: return
+        attempts = 0
+        start(url)
+    }
+
+    private fun replayFrom(file: java.io.File, startMs: Long) {
+        recording = false
+        behindLive = true
+        paused = false
+        val media = Media(libVlc, Uri.fromFile(file))
+        media.addOption(":start-time=${startMs / 1000.0}")
+        lastProgress = System.currentTimeMillis()
+        val gen = ++startGen
+        io.execute {
+            try {
+                if (gen != startGen) { media.release(); return@execute }
+                mediaPlayer.media = media
+                media.release()
+                mediaPlayer.play()
+            } catch (e: Exception) {
+            }
+        }
+    }
+
+    /** Jump [ms] milliseconds (negative = back). Returns a short message when it cannot be done, else an empty string. */
+    fun seekBy(ms: Long): String {
+        val mp = mediaPlayer
+        if (behindLive) {
+            val t = mp.time
+            val len = mp.length
+            if (ms > 0 && len > 0 && t + ms >= len - 2000) { goLive(); return "" }
+            var target = (t + ms).coerceAtLeast(0L)
+            if (len > 0) target = target.coerceAtMost(len)
+            mp.time = target
+            lastProgress = System.currentTimeMillis()
+            return ""
+        }
+        if (ms > 0) return "Already live"
+        val file = timeshiftDir.listFiles()?.filter { it.isFile }?.maxByOrNull { it.lastModified() }
+        android.util.Log.i("IptvRewind", "rewind: recording=$recording file=${file?.name} bytes=${file?.length()} playerTime=${mp.time} recStart=$recStartPlayerTime")
+        if (!recording || file == null) return "Rewind isn't available on this stream (no recording started)"
+        val elapsed = mp.time - recStartPlayerTime
+        if (elapsed < 3000) return "Not enough buffered yet - try again in a few seconds"
+        replayFrom(file, (elapsed + ms).coerceAtLeast(0L))
+        return ""
+    }
 
     fun togglePause() {
         if (mediaPlayer.isPlaying) { mediaPlayer.pause(); paused = true } else { mediaPlayer.play(); paused = false }
